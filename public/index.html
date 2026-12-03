@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>设备数据看板</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #f5f6f8; color: #1a1d21;
+    font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 24px 20px 48px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+  .sub { color: #6b7280; font-size: 13px; margin-bottom: 20px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: #fff; border: 1px solid #e8eaed; border-radius: 10px; padding: 14px 16px; }
+  .card .label { font-size: 12px; color: #6b7280; }
+  .card .value { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .panel { background: #fff; border: 1px solid #e8eaed; border-radius: 12px; padding: 16px 18px; margin-bottom: 16px; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  .panel-title { font-size: 14px; font-weight: 600; }
+  .devices { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid #e8eaed; background: #fff; color: #374151;
+    padding: 6px 12px; border-radius: 999px; cursor: pointer; font-size: 13px;
+  }
+  .chip[aria-pressed="true"] { background: #1a1d21; border-color: #1a1d21; color: #fff; }
+  .metrics { display: flex; gap: 8px; flex-wrap: wrap; }
+  .metric {
+    border: 1px solid #e8eaed; background: #fafbfc; padding: 5px 12px; border-radius: 8px;
+    cursor: pointer; font-size: 13px; font-variant-numeric: tabular-nums;
+  }
+  .metric[aria-pressed="true"] { background: #eef4ff; border-color: #bfd3f8; color: #1d4ed8; }
+  svg { display: block; width: 100%; height: 260px; }
+  .axis { stroke: #e8eaed; stroke-width: 1; }
+  .axis-text { fill: #9ca3af; font-size: 11px; }
+  .empty { color: #9ca3af; text-align: center; padding: 60px 0; font-size: 13px; }
+  .dot { fill: #2563eb; }
+  .foot { color: #9ca3af; font-size: 12px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>设备数据看板</h1>
+  <div class="sub">接入设备 · 实时上报 · 时间分桶聚合 · 可视化</div>
+
+  <div class="cards">
+    <div class="card"><div class="label">在线设备</div><div class="value" id="s-devices">–</div></div>
+    <div class="card"><div class="label">累计数据点</div><div class="value" id="s-rows">–</div></div>
+    <div class="card"><div class="label">最近上报</div><div class="value" id="s-last" style="font-size:16px">–</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title">设备列表</div>
+      <div class="devices" id="devices"></div>
+    </div>
+    <div class="panel-head">
+      <div class="panel-title" id="chart-title">—</div>
+      <div class="metrics" id="metrics"></div>
+    </div>
+    <svg id="chart" viewBox="0 0 1000 260" preserveAspectRatio="none" aria-label="指标趋势图"></svg>
+    <div class="foot" id="foot"></div>
+  </div>
+</div>
+
+<script>
+const api = (p) => fetch(p).then((r) => r.json());
+
+const state = { devices: [], deviceId: null, metric: null, points: [], latest: [] };
+
+const $ = (id) => document.getElementById(id);
+const fmtTime = (ms) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
+
+async function loadDevices() {
+  state.devices = await api('/api/devices');
+  if (!state.deviceId && state.devices.length) state.deviceId = state.devices[0].id;
+
+  $('devices').innerHTML = state.devices.map((d) => `
+    <button class="chip" data-id="${d.id}" aria-pressed="${d.id === state.deviceId}">
+      ${d.name}
+    </button>`).join('') || '<span class="foot">还没有设备，先跑一次 npm run sim</span>';
+
+  $('devices').querySelectorAll('button').forEach((b) => {
+    b.onclick = () => {
+      state.deviceId = Number(b.dataset.id);
+      state.metric = null;
+      refresh();
+    };
+  });
+}
+
+async function loadSeries() {
+  if (!state.deviceId) return;
+  const d = state.devices.find((x) => x.id === state.deviceId);
+  if (!d) return;
+
+  const to = Date.now();
+  const from = to - 10 * 60_000;   // 看最近 10 分钟
+  const bucket = 30_000;           // 30 秒一个桶
+
+  const latest = await api(`/api/devices/${d.id}/latest`);
+  state.latest = latest.metrics;
+  if (!state.metric && state.latest.length) state.metric = state.latest[0].metric;
+
+  $('metrics').innerHTML = state.latest.map((m) => `
+    <button class="metric" data-m="${m.metric}" aria-pressed="${m.metric === state.metric}">
+      ${m.metric} <strong>${m.value}</strong>
+    </button>`).join('');
+
+  $('metrics').querySelectorAll('button').forEach((b) => {
+    b.onclick = () => { state.metric = b.dataset.m; refresh(); };
+  });
+
+  if (!state.metric) { state.points = []; return; }
+
+  const res = await api(
+    `/api/devices/${d.id}/series?metric=${state.metric}&from=${from}&to=${to}&bucket=${bucket}`
+  );
+  state.points = res.points;
+  $('chart-title').textContent = `${d.name} · ${state.metric} · 最近 10 分钟（${bucket / 1000}s 均值）`;
+}
+
+function drawChart() {
+  const svg = $('chart');
+  const W = 1000, H = 260, P = { l: 52, r: 12, t: 16, b: 28 };
+  const pts = state.points;
+
+  if (!pts.length) {
+    svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" class="axis-text">
+      暂无数据，先启动模拟器</text>`;
+    return;
+  }
+
+  const xs = pts.map((p) => p.bucket);
+  const ys = pts.map((p) => p.avg);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const padY = (maxY - minY || 1) * 0.2;
+  const y0 = minY - padY, y1 = maxY + padY;
+
+  const X = (x) => P.l + ((x - minX) / (maxX - minX || 1)) * (W - P.l - P.r);
+  const Y = (y) => H - P.b - ((y - y0) / (y1 - y0 || 1)) * (H - P.t - P.b);
+
+  const ticks = Array.from({ length: 5 }, (_, i) => y0 + ((y1 - y0) / 4) * i);
+  const grid = ticks.map((t) => `
+    <line class="axis" x1="${P.l}" y1="${Y(t)}" x2="${W - P.r}" y2="${Y(t)}" />
+    <text class="axis-text" x="${P.l - 8}" y="${Y(t) + 4}" text-anchor="end">${t.toFixed(1)}</text>
+  `).join('');
+
+  const anchors = ['start', 'middle', 'end'];
+  const xTicks = [minX, minX + (maxX - minX) / 2, maxX].map((t, i) => `
+    <text class="axis-text" x="${X(t)}" y="${H - 8}" text-anchor="${anchors[i]}">${fmtTime(t)}</text>
+  `).join('');
+
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${X(p.bucket).toFixed(1)},${Y(p.avg).toFixed(1)}`).join(' ');
+  const area = `${line} L${X(maxX).toFixed(1)},${H - P.b} L${X(minX).toFixed(1)},${H - P.b} Z`;
+  const last = pts[pts.length - 1];
+
+  svg.innerHTML = `
+    <path d="${area}" fill="#2563eb" opacity="0.07" />
+    <path d="${line}" fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round" />
+    ${grid}${xTicks}
+    <circle class="dot" cx="${X(last.bucket)}" cy="${Y(last.avg)}" r="4" />
+  `;
+
+  $('foot').textContent =
+    `共 ${pts.length} 个聚合点 · 最近值 ${last.avg} · 区间 ${last.min}~${last.max} · ${fmtTime(last.bucket)}`;
+}
+
+async function loadStats() {
+  const s = await api('/api/health');
+  $('s-devices').textContent = s.devices;
+  $('s-rows').textContent = s.rows.toLocaleString();
+  $('s-last').textContent = s.lastTs ? fmtTime(s.lastTs) : '–';
+}
+
+async function refresh() {
+  await loadDevices();
+  await loadSeries();
+  drawChart();
+  await loadStats();
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
