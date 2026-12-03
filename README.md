@@ -90,7 +90,7 @@ test/api.test.js  node:test 接口测试
 **5. 为什么 device_key 放在请求头而不是 body**
 上报接口的 body 是业务数据，鉴权信息属于传输层；同时方便在网关/反向代理层统一校验。
 
-## 已知限制（面试被问到时主动说，比被问出来好）
+## 已知限制
 
 - 目前是 HTTP 上报，真实设备更多走 **MQTT**，需要加一个 broker 和订阅端做协议转换
 - SQLite 单机够用，数据量上去要换时序库（InfluxDB / TDengine / TimescaleDB）
